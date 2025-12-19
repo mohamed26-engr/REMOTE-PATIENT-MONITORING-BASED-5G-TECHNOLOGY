@@ -1,0 +1,214 @@
+# webpagespoc.py
+import os
+import socket
+import json
+import time
+import threading
+import traceback
+from collections import deque
+from flask import Flask, render_template, request, redirect, url_for, jsonify, session, flash
+
+from werkzeug.security import generate_password_hash, check_password_hash
+
+# App
+app = Flask(__name__, static_folder="static", template_folder="templates")
+app.secret_key = os.environ.get("SECRET_KEY", "change_this_to_a_secure_random_value")
+
+# Ensure instance dir exists
+os.makedirs(os.path.join(app.root_path, "instance"), exist_ok=True)
+
+# Users file (simple JSON store)
+USERS_PATH = os.path.join(app.root_path, "instance", "users.json")
+
+def load_users():
+    if not os.path.exists(USERS_PATH):
+        return {}
+    try:
+        with open(USERS_PATH, "r") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+def save_users(users):
+    with open(USERS_PATH, "w") as f:
+        json.dump(users, f)
+
+# If no users file, create empty
+if not os.path.exists(USERS_PATH):
+    save_users({})
+
+# ------------------ Data storage (in-memory deques) ------------------
+MAX_LEN = 2000
+hr_data = deque(maxlen=MAX_LEN)
+spo2_data = deque(maxlen=MAX_LEN)
+temp_data = deque(maxlen=MAX_LEN)
+ecg_data = deque(maxlen=MAX_LEN)
+status_data = deque(maxlen=MAX_LEN)
+time_data = deque(maxlen=MAX_LEN)
+
+# ------------------ Helper "current_user" for templates ------------------
+class SimpleCurrentUser:
+    def __init__(self, session):
+        self._s = session
+    @property
+    def is_authenticated(self):
+        return bool(self._s.get("logged_in"))
+    @property
+    def is_admin(self):
+        return bool(self._s.get("is_admin"))
+    @property
+    def email(self):
+        return self._s.get("email")
+@app.context_processor
+def inject_current_user():
+    return {"current_user": SimpleCurrentUser(session)}
+
+# ------------------ Auth routes (register/login/logout) ------------------
+@app.route("/register", methods=["GET", "POST"])
+def register():
+    if request.method == "POST":
+        email = (request.form.get("email") or "").strip().lower()
+        pwd = request.form.get("password", "")
+        pwd2 = request.form.get("confirm", "")
+        if not email or not pwd:
+            flash("Email and password are required", "error")
+            return redirect(url_for("register"))
+        if pwd != pwd2:
+            flash("Passwords do not match", "error")
+            return redirect(url_for("register"))
+        users = load_users()
+        if email in users:
+            flash("Email already registered", "error")
+            return redirect(url_for("register"))
+        users[email] = {
+            "password": generate_password_hash(pwd),
+            "is_admin": False
+        }
+        save_users(users)
+        flash("Account created — please log in", "success")
+        return redirect(url_for("login"))
+    # GET -> render register form
+    return render_template("register.html")
+
+@app.route("/login", methods=["GET", "POST"])
+def login():
+    if request.method == "POST":
+        email = (request.form.get("email") or "").strip().lower()
+        pwd = request.form.get("password", "")
+        users = load_users()
+        user = users.get(email)
+        if user and check_password_hash(user.get("password",""), pwd):
+            session["logged_in"] = True
+            session["email"] = email
+            session["is_admin"] = bool(user.get("is_admin"))
+            flash("Logged in", "success")
+            return redirect(url_for("index"))
+        else:
+            flash("Invalid email or password", "error")
+            return redirect(url_for("login"))
+    # GET
+    return render_template("index.html")
+
+@app.route("/logout")
+def logout():
+    session.clear()
+    flash("Logged out", "info")
+    return redirect(url_for("index"))
+
+# Simple profile/admin placeholders
+@app.route("/profile")
+def profile():
+    if not session.get("logged_in"):
+        return redirect(url_for("login"))
+    return "<h2>Profile</h2><p>Email: {}</p><p><a href='/'>Back</a></p>".format(session.get("email"))
+
+@app.route("/admin")
+def admin():
+    if not session.get("logged_in") or not session.get("is_admin"):
+        return ("Forbidden", 403)
+    return "<h2>Admin area</h2><p>Demo admin content</p>"
+
+# ------------------ Data endpoints ------------------
+@app.route("/data")
+def data():
+    if not session.get("logged_in"):
+        return jsonify({"error": "unauthenticated"}), 401
+    return jsonify({
+        "time": list(time_data),
+        "heart_rate": list(hr_data),
+        "spo2": list(spo2_data),
+        "temperature": list(temp_data),
+        "ecg": list(ecg_data),
+        "status": list(status_data),
+    })
+
+@app.route("/latest")
+def latest():
+    if not session.get("logged_in"):
+        return jsonify({"error": "unauthenticated"}), 401
+    def last(d): return d[-1] if len(d) else None
+    return jsonify({
+        "time": last(time_data),
+        "heart_rate": last(hr_data),
+        "spo2": last(spo2_data),
+        "temperature": last(temp_data),
+        "ecg": last(ecg_data),
+        "status": last(status_data),
+    })
+
+# ------------------ UDP listener ------------------
+UDP_IP = "0.0.0.0"
+UDP_PORT = 5005
+
+def receive_udp():
+    print(f"📡 Listening for UDP data on port {UDP_PORT}...")
+    while True:
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                sock.bind((UDP_IP, UDP_PORT))
+                while True:
+                    try:
+                        data, addr = sock.recvfrom(8192)
+                        s = data.decode("utf-8", errors="ignore").strip()
+                        if not s:
+                            continue
+                        # Debug
+                        print("Raw UDP:", s[:200])
+                        if s.startswith("{") and s.endswith("}"):
+                            try:
+                                obj = json.loads(s)
+                            except json.JSONDecodeError:
+                                print("JSON decode failed:", s[:200])
+                                continue
+                            hr = obj.get("heart_rate")
+                            spo2 = obj.get("spo2")
+                            temp = obj.get("temperature")
+                            ecg = obj.get("ecg")
+                            status = obj.get("status")
+                            hr_data.append(hr if hr is not None else None)
+                            spo2_data.append(spo2 if spo2 is not None else None)
+                            temp_data.append(temp if temp is not None else None)
+                            ecg_data.append(ecg if ecg is not None else None)
+                            status_data.append(status if status is not None else None)
+                            time_data.append(int(time.time() * 1000))
+                            print(f"Inserted: HR={hr} SpO2={spo2} Temp={temp} ECG={ecg} Status={status}")
+                        else:
+                            print("Ignored non-JSON UDP packet")
+                    except Exception as e:
+                        print("UDP inner error:", e)
+                        traceback.print_exc()
+                        time.sleep(1)
+        except Exception as e:
+            print("UDP socket error; restarting listener:", e)
+            traceback.print_exc()
+            time.sleep(3)
+
+# Index route shows the combined template (login if not authenticated)
+@app.route("/")
+def index():
+    return render_template("index.html")
+
+if __name__ == "__main__":
+    t = threading.Thread(target=receive_udp, daemon=True)
+    t.start()
+    app.run(host="0.0.0.0", port=5000, debug=False)

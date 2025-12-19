@@ -1,0 +1,7 @@
+:root { --bg: #0b1630; --card: rgba(18,26,48,.92); --accent: #6ad2ff; --accent2: #6b7dff; --text: #e9eeff; }
+body { background: var(--bg); color: var(--text); font-family: Inter, system-ui, Arial, sans-serif; margin: 12px; }
+.auth-card, .card { background: var(--card); border-radius: 12px; padding: 14px; box-shadow: 0 8px 30px rgba(0,0,0,0.4); }
+.kpi-box { background: #fff; color: #111; padding: 10px; border-radius: 8px; min-width: 120px; text-align: center; }
+.chart-container { background: #fff; padding: 8px; border-radius: 10px; }
+a { color: var(--accent2); text-decoration: none; }
+button { cursor: pointer; }

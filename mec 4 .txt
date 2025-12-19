@@ -1,0 +1,110 @@
+MEC  4
+
+
+"""
+webpagespoc.py
+
+Integrated UDP receiver + Flask dashboard for the Remote Patient Monitor.
+- Listens for UDP JSON payloads (e.g. {"heart_rate":63,"spo2":95,"temperature":31.12,"ecg":1826,"status":"OK"})
+- Keeps a sliding window of the most recent samples (WINDOW_SIZE)
+- Serves a Chart.js sliding-window dashboard at '/' and provides /latest and /window endpoints
+"""
+
+from flask import Flask, render_template, jsonify
+import threading
+import socket
+import json
+from collections import deque
+from datetime import datetime
+
+# ----- Configuration -----
+UDP_IP = "0.0.0.0"      # Listen on all interfaces
+UDP_PORT = 5005         # Port the ESP32 (or bridge) will send to
+WINDOW_SIZE = 120       # Number of samples to keep in the sliding buffer
+FLASK_PORT = 5000       # Web dashboard port
+# --------------------------
+
+app = Flask(__name__)
+
+# Deques hold dicts {'t': iso_ts, 'v': value}
+hr_deque = deque(maxlen=WINDOW_SIZE)
+spo2_deque = deque(maxlen=WINDOW_SIZE)
+temp_deque = deque(maxlen=WINDOW_SIZE)
+ecg_deque = deque(maxlen=WINDOW_SIZE)
+status_deque = deque(maxlen=WINDOW_SIZE)
+
+def push_reading(ts_iso, hr, spo2, temp, ecg, status):
+    """Append a reading to all deques (value can be None/null)."""
+    hr_deque.append({'t': ts_iso, 'v': hr})
+    spo2_deque.append({'t': ts_iso, 'v': spo2})
+    temp_deque.append({'t': ts_iso, 'v': temp})
+    ecg_deque.append({'t': ts_iso, 'v': ecg})
+    status_deque.append({'t': ts_iso, 'v': status})
+
+def udp_listener():
+    """Background thread: listens for UDP packets and parses JSON payloads."""
+    print(f"[UDP] Listening on {UDP_IP}:{UDP_PORT}")
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.bind((UDP_IP, UDP_PORT))
+    while True:
+        try:
+            data, addr = sock.recvfrom(4096)
+            s = data.decode('utf-8', errors='ignore').strip()
+            # Accept payload even if line contains extra chars - extract JSON object substring
+            start = s.find('{')
+            end = s.rfind('}')
+            if start != -1 and end != -1 and end > start:
+                js = s[start:end+1]
+                obj = json.loads(js)
+                hr = obj.get('heart_rate')
+                spo2 = obj.get('spo2')
+                temp = obj.get('temperature')
+                ecg = obj.get('ecg')
+                status = obj.get('status', '')
+                ts_iso = datetime.utcnow().isoformat() + 'Z'
+                push_reading(ts_iso, hr, spo2, temp, ecg, status)
+                print(f"[UDP] {addr} -> HR={hr} SPO2={spo2} T={temp} ECG={ecg} STATUS={status}")
+            else:
+                # nothing JSON-like found
+                print("[UDP] Ignored non-JSON payload:", s[:200])
+        except Exception as e:
+            # keep listener alive on exceptions
+            print("[UDP] Exception:", e)
+
+# Flask routes
+@app.route('/')
+def index():
+    return render_template('index.html')
+
+@app.route('/latest')
+def latest():
+    """Return the most recent sample for quick append polling."""
+    if len(hr_deque) == 0:
+        return jsonify({'ok': False, 'message': 'no data yet'})
+    return jsonify({
+        'ok': True,
+        'hr': hr_deque[-1],
+        'spo2': spo2_deque[-1],
+        'temp': temp_deque[-1],
+        'ecg': ecg_deque[-1],
+        'status': status_deque[-1]
+    })
+
+@app.route('/window')
+def window():
+    """Return whole stored window (used by client at startup)."""
+    return jsonify({
+        'ok': True,
+        'hr': list(hr_deque),
+        'spo2': list(spo2_deque),
+        'temp': list(temp_deque),
+        'ecg': list(ecg_deque),
+        'status': list(status_deque)
+    })
+
+if __name__ == '__main__':
+    # Start UDP listener thread
+    t = threading.Thread(target=udp_listener, daemon=True)
+    t.start()
+    print(f"[WEB] Starting Flask on 0.0.0.0:{FLASK_PORT}")
+    app.run(host='0.0.0.0', port=FLASK_PORT, debug=False)
