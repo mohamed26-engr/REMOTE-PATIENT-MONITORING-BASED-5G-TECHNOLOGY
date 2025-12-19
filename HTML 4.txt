@@ -1,0 +1,168 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Remote Patient Monitor</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="stylesheet" href="{{ url_for('static', filename='styles.css') }}">
+  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+  <style>
+    body { font-family: Inter, system-ui, "Segoe UI", Arial, sans-serif; margin: 16px; background: #0b1630; color:#e9eeff; }
+    a { color: #6b7dff; }
+    .auth-wrap{min-height:60vh;display:grid;place-items:center}
+    .auth-card{background:rgba(18,26,48,.92);padding:18px;border-radius:12px;max-width:520px;width:100%}
+    .kpi-box{background:#fff;color:#222;border-radius:8px;padding:10px;min-width:120px;text-align:center}
+    .chart-container{background:#fff;padding:8px;border-radius:10px}
+    table{width:100%;background:#fff;border-collapse:collapse}
+    table th, table td{padding:8px;text-align:left}
+  </style>
+</head>
+<body>
+
+{%- if not current_user.is_authenticated -%}
+  <div class="auth-wrap">
+    <div class="auth-card">
+      <div style="display:flex;align-items:center;gap:12px;margin-bottom:8px">
+        <div style="width:40px;height:40px;border-radius:8px;display:grid;place-items:center;background:linear-gradient(135deg,#6ad2ff,#6b7dff);color:#042">🩺</div>
+        <div style="font-weight:800;font-size:18px">Remote Patient Monitor</div>
+      </div>
+
+      <h1 style="margin:6px 0 4px">Sign in</h1>
+      <p style="color:#9fb2d9;margin-bottom:12px">Enter your account to view live vitals.</p>
+
+      <form action="{{ url_for('login') }}" method="post" style="display:grid;gap:10px">
+        <input name="email" type="email" placeholder="Email address" required autofocus style="padding:10px;border-radius:8px;border:1px solid rgba(255,255,255,0.06);background:rgba(255,255,255,0.02);color:inherit">
+        <input name="password" type="password" placeholder="Password" required style="padding:10px;border-radius:8px;border:1px solid rgba(255,255,255,0.06);background:rgba(255,255,255,0.02);color:inherit">
+        <div style="display:flex;justify-content:space-between;align-items:center">
+          <a href="{{ url_for('register') }}">Create account</a>
+          <button type="submit" style="background:linear-gradient(180deg,#6ad2ff,#3c66ff);border:none;padding:10px 14px;border-radius:8px;color:#042;font-weight:700">Login</button>
+        </div>
+
+        {% with messages = get_flashed_messages(with_categories=true) %}
+          {% if messages %}
+            <div style="margin-top:8px;color:#ffd2d2">
+              {% for cat,msg in messages %}<div>{{ msg }}</div>{% endfor %}
+            </div>
+          {% endif %}
+        {% endwith %}
+      </form>
+    </div>
+  </div>
+
+{%- else -%}
+  <header style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px">
+    <div style="font-weight:800;font-size:18px">Remote Patient Monitor</div>
+    <div style="display:flex;gap:12px;align-items:center">
+      <a href="{{ url_for('profile') }}">Profile</a>
+      {% if current_user.is_admin %}<a href="{{ url_for('admin') }}">Admin</a>{% endif %}
+      <a href="{{ url_for('logout') }}">Logout</a>
+    </div>
+  </header>
+
+  <section id="kpis" style="display:flex;gap:12px;flex-wrap:wrap;margin-bottom:16px">
+    <div class="kpi-box">
+      <div style="font-size:12px;color:#666">Heart Rate</div>
+      <div style="font-size:26px;font-weight:800" id="kpi-hr">--</div>
+      <div style="font-size:12px;color:#888">bpm</div>
+    </div>
+    <div class="kpi-box">
+      <div style="font-size:12px;color:#666">SpO₂</div>
+      <div style="font-size:26px;font-weight:800" id="kpi-spo2">--</div>
+      <div style="font-size:12px;color:#888">%</div>
+    </div>
+    <div class="kpi-box">
+      <div style="font-size:12px;color:#666">Temperature</div>
+      <div style="font-size:26px;font-weight:800" id="kpi-temp">--</div>
+      <div style="font-size:12px;color:#888">°C</div>
+    </div>
+    <div class="kpi-box">
+      <div style="font-size:12px;color:#666">ECG</div>
+      <div style="font-size:26px;font-weight:800" id="kpi-ecg">--</div>
+    </div>
+    <div class="kpi-box">
+      <div style="font-size:12px;color:#666">Status</div>
+      <div id="kpi-status" style="padding:6px 10px;border-radius:999px;background:#eef;color:#223">—</div>
+    </div>
+  </section>
+
+  <section style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:14px">
+    <div class="chart-container"><canvas id="hrChart" height="150"></canvas></div>
+    <div class="chart-container"><canvas id="spo2Chart" height="150"></canvas></div>
+    <div class="chart-container"><canvas id="tempChart" height="150"></canvas></div>
+    <div class="chart-container"><canvas id="ecgChart" height="150"></canvas></div>
+  </section>
+
+  <section style="margin-top:16px;background:#fff;padding:10px;border-radius:8px;color:#000">
+    <h3 style="margin:6px 0">Recent readings</h3>
+    <table id="recentTable" style="width:100%">
+      <thead><tr><th>Time</th><th>HR</th><th>SpO₂</th><th>Temp</th><th>ECG</th><th>Status</th></tr></thead>
+      <tbody></tbody>
+    </table>
+  </section>
+
+  <script>
+    function makeLineChart(el, label) {
+      return new Chart(el.getContext('2d'), {
+        type: 'line',
+        data: { labels: [], datasets: [{ label, data: [], pointRadius: 0, borderWidth: 2, fill: false }] },
+        options: { animation: false, spanGaps: true, responsive: true, maintainAspectRatio: false, scales: { x: { display: false } } }
+      });
+    }
+    const hrChart = makeLineChart(document.getElementById('hrChart'), 'Heart Rate');
+    const spo2Chart = makeLineChart(document.getElementById('spo2Chart'), 'SpO₂');
+    const tempChart = makeLineChart(document.getElementById('tempChart'), 'Temperature');
+    const ecgChart = makeLineChart(document.getElementById('ecgChart'), 'ECG');
+
+    function updateChart(chart, labels, data){ chart.data.labels = labels || []; chart.data.datasets[0].data = data || []; chart.update('none'); }
+
+    async function fetchData(){
+      try {
+        const res = await fetch('/data', { cache: 'no-store' });
+        if(!res.ok) throw new Error('fetch failed ' + res.status);
+        const json = await res.json();
+
+        updateChart(hrChart, json.time, json.heart_rate);
+        updateChart(spo2Chart, json.time, json.spo2);
+        updateChart(tempChart, json.time, json.temperature);
+        updateChart(ecgChart, json.time, json.ecg);
+
+        const last = arr => Array.isArray(arr) && arr.length ? arr[arr.length-1] : null;
+        const hr = last(json.heart_rate), sp = last(json.spo2), tp = last(json.temperature), ecg = last(json.ecg), st = last(json.status);
+
+        document.getElementById('kpi-hr').textContent = hr ?? '--';
+        document.getElementById('kpi-spo2').textContent = sp ?? '--';
+        document.getElementById('kpi-temp').textContent = (typeof tp === 'number' ? tp.toFixed(2) : tp ?? '--');
+        document.getElementById('kpi-ecg').textContent = ecg ?? '--';
+        const stEl = document.getElementById('kpi-status');
+        stEl.textContent = st ?? '—';
+        if(st && /off|error|low|alert/i.test(st)){ stEl.style.background='#fee'; stEl.style.color='#a00'; } else { stEl.style.background='#eef'; stEl.style.color='#223'; }
+
+        renderRecent(json);
+      } catch(e) {
+        console.warn('fetch /data failed', e);
+      }
+    }
+
+    function renderRecent(json){
+      const tbody = document.querySelector('#recentTable tbody');
+      tbody.innerHTML = '';
+      const len = (json.time || []).length;
+      const n = Math.min(10, len);
+      for(let i = len - n; i < len; i++){
+        if(i < 0) continue;
+        const tr = document.createElement('tr');
+        const t = json.time[i];
+        const timeStr = t ? new Date(t).toLocaleString() : '';
+        tr.innerHTML = `<td>${timeStr}</td><td>${json.heart_rate[i] ?? ''}</td><td>${json.spo2[i] ?? ''}</td><td>${(typeof json.temperature[i] === 'number')? json.temperature[i].toFixed(2) : (json.temperature[i] ?? '')}</td><td>${json.ecg[i] ?? ''}</td><td>${json.status[i] ?? ''}</td>`;
+        tbody.appendChild(tr);
+      }
+    }
+
+    fetchData();
+    setInterval(fetchData, 2000);
+  </script>
+
+{%- endif -%}
+
+</body>
+</html>
